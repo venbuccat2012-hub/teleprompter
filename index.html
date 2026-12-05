@@ -47,6 +47,11 @@
   #cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; background: #000; }
   #cam.selfie { transform: scaleX(-1); }
   #prompter.cam #cam { display: block; }
+  #beautyCanvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+  #beautyCanvas.selfie { transform: scaleX(-1); }
+  #prompter.cam.beauty #beautyCanvas { display: block; }
+  #prompter.cam.beauty #cam { opacity: 0; } /* keeps playing underneath; the smoothed copy is shown instead */
+  #prompter:not(.beauty) .beautyOnly { display: none !important; }
 
   #scroller { position: absolute; inset: 0; overflow-y: scroll; scrollbar-width: none; }
   #scroller::-webkit-scrollbar { display: none; }
@@ -126,6 +131,7 @@
     #bar label .val { display: none; }
     #recBadge { top: max(10px, env(safe-area-inset-top)); }
     #prompter:not(.cam) #bar .camOnly { display: none !important; }
+    #prompter:not(.beauty) #bar .beautyOnly { display: none !important; }
   }
 </style>
 </head>
@@ -167,6 +173,7 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
 <!-- ============ PROMPTER ============ -->
 <section id="prompter" aria-label="Teleprompter">
   <video id="cam" class="selfie" autoplay muted playsinline></video>
+  <canvas id="beautyCanvas" class="selfie"></canvas>
   <div id="scroller"><div id="script"></div></div>
   <div id="fadeTop"></div><div id="fadeBot"></div>
   <div id="guide"></div>
@@ -202,6 +209,8 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     <button class="btn camOnly extra" id="flipBtn" title="Flip the camera preview like a mirror (the recording is not flipped)">Selfie view</button>
     <label class="camOnly extra">Shade <input type="range" id="dim" min="0" max="90" step="5"><span class="val" id="dimVal"></span></label>
     <label class="camOnly extra">Text area <input type="range" id="band" min="20" max="100" step="5"><span class="val" id="bandVal"></span></label>
+    <button class="btn camOnly" id="beautyBtn" title="Gently smooth skin (also applies to the recording)">✨ Beautify</button>
+    <label class="camOnly beautyOnly">Smooth <input type="range" id="beautyAmt" min="10" max="100" step="5"><span class="val" id="beautyAmtVal"></span></label>
     <button class="btn" id="moreBtn" title="More settings">⚙ More</button>
     <button class="btn camOnly" id="recBtn" title="Start / stop recording">● Record</button>
   </div>
@@ -234,7 +243,9 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     selfie: store.get("selfie", true),
     dim: store.get("dim", 45),
     band: store.get("band", 40),
-    camId: store.get("camId", "")
+    camId: store.get("camId", ""),
+    beauty: store.get("beauty", false),
+    beautyAmt: store.get("beautyAmt", 40)
   };
 
   text.value = store.get("script", "");
@@ -278,6 +289,9 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     script.style.maxWidth = settings.width + "vw";
     script.classList.toggle("mirror", settings.mirror);
     cam.classList.toggle("selfie", settings.selfie);
+    $("beautyCanvas").classList.toggle("selfie", settings.selfie);
+    $("beautyAmt").value = settings.beautyAmt; $("beautyAmtVal").textContent = settings.beautyAmt + "%";
+    $("beautyBtn").classList.toggle("active", settings.beauty);
     $("mirrorBtn").classList.toggle("active", settings.mirror);
     $("countBtn").classList.toggle("active", settings.countdown);
     $("flipBtn").classList.toggle("active", settings.selfie);
@@ -300,7 +314,7 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     if (recorder && recorder.state !== "inactive") stopRecording();
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = null; cam.srcObject = null;
-    prompter.classList.remove("cam");
+    prompter.classList.remove("cam", "beauty");
     applySettings();
   }
 
@@ -332,12 +346,20 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
       }
     }
     cam.srcObject = stream;
+    // if the phone takes the camera away (a call, another app), save what we have
+    stream.getTracks().forEach(t => t.addEventListener("ended", () => {
+      if (recorder && recorder.state !== "inactive") {
+        stopRecording(); pause();
+        toast("The camera was interrupted, so recording stopped. What was recorded so far has been kept.", 9000);
+      }
+    }));
     prompter.classList.add("cam");
     const track = stream.getVideoTracks()[0];
     const s = track && track.getSettings ? track.getSettings() : {};
     if (s.deviceId) { settings.camId = s.deviceId; }
     await listCameras();
     applySettings();
+    updateBeauty();
     return true;
   }
 
@@ -355,6 +377,99 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     } catch (e) { camSelect.classList.add("single"); }
   }
   camSelect.onchange = () => { settings.camId = camSelect.value; startCamera(camSelect.value); };
+
+  /* ---------- beautify (gentle skin smoothing, done on the graphics chip) ---------- */
+  const bcan = $("beautyCanvas");
+  let gl = null, uStep = null, uAmt = null, beautyLoop = 0, glFailed = false;
+
+  function initGL() {
+    if (gl || glFailed) return !!gl;
+    try {
+      gl = bcan.getContext("webgl", { preserveDrawingBuffer: true, premultipliedAlpha: false }) ||
+           bcan.getContext("experimental-webgl", { preserveDrawingBuffer: true });
+    } catch (e) { gl = null; }
+    if (!gl) { glFailed = true; return false; }
+    const vs = "attribute vec2 p; varying vec2 uv; void main(){ uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
+    const fs = [
+      "precision mediump float;",
+      "uniform sampler2D tex; uniform vec2 stepPx; uniform float amt; varying vec2 uv;",
+      "void main(){",
+      "  vec3 c = texture2D(tex, uv).rgb;",
+      "  vec3 sum = vec3(0.0); float wsum = 0.0;",
+      "  for (int x = -2; x <= 2; x++) { for (int y = -2; y <= 2; y++) {",
+      "    vec2 o = vec2(float(x), float(y));",
+      "    vec3 s = texture2D(tex, uv + o * stepPx).rgb;",
+      "    vec3 d = s - c;",
+      "    float w = exp(-dot(d, d) * 60.0) * exp(-dot(o, o) / 6.0);", // keeps edges (eyes, lips, hair) sharp
+      "    sum += s * w; wsum += w;",
+      "  } }",
+      "  vec3 smoothC = sum / wsum;",
+      "  vec3 outC = mix(c, smoothC, amt);",
+      "  outC += (1.0 - outC) * 0.05 * amt;", // a touch of glow
+      "  gl_FragColor = vec4(outC, 1.0);",
+      "}"
+    ].join("\n");
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { gl = null; glFailed = true; return false; }
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, "p");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    uStep = gl.getUniformLocation(prog, "stepPx");
+    uAmt = gl.getUniformLocation(prog, "amt");
+    return true;
+  }
+
+  function renderBeauty() {
+    if (!beautyActive()) { beautyLoop = 0; return; }
+    if (cam.readyState >= 2 && cam.videoWidth) {
+      const w = cam.videoWidth, h = cam.videoHeight;
+      const k = Math.min(1, 1920 / Math.max(w, h));
+      const cw = Math.round(w * k), ch = Math.round(h * k);
+      if (bcan.width !== cw || bcan.height !== ch) { bcan.width = cw; bcan.height = ch; gl.viewport(0, 0, cw, ch); }
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, cam);
+        const spread = Math.max(1, Math.min(cw, ch) / 540) * 1.6; // same look at any camera resolution
+        gl.uniform2f(uStep, spread / cw, spread / ch);
+        gl.uniform1f(uAmt, settings.beautyAmt / 100);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      } catch (e) {}
+    }
+    beautyLoop = requestAnimationFrame(renderBeauty);
+  }
+
+  function beautyActive() { return settings.beauty && !!stream && !!gl; }
+
+  function updateBeauty() {
+    if (settings.beauty && stream && !initGL()) {
+      settings.beauty = false;
+      toast("Beautify isn't available on this device.", 6000);
+    }
+    prompter.classList.toggle("beauty", beautyActive());
+    if (beautyActive() && !beautyLoop) beautyLoop = requestAnimationFrame(renderBeauty);
+  }
+
+  $("beautyBtn").onclick = () => {
+    if (recorder && recorder.state !== "inactive") { toast("Stop recording first, then turn Beautify on or off.", 5000); return; }
+    settings.beauty = !settings.beauty;
+    applySettings();
+    updateBeauty();
+  };
+  $("beautyAmt").oninput = e => { settings.beautyAmt = +e.target.value; applySettings(); };
 
   $("camBtn").onclick = () => {
     if (stream) { stopCamera(); settings.useCam = false; }
@@ -378,15 +493,25 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     recType = pickType();
     if (recType === null) { toast("This browser can't record video. Try Microsoft Edge or Google Chrome.", 8000); return; }
     chunks = [];
+    // With Beautify on, record the smoothed picture (plus the microphone) instead of the raw camera.
+    let src = stream;
+    if (beautyActive() && bcan.captureStream) {
+      try {
+        const v = bcan.captureStream(30).getVideoTracks();
+        if (v.length) src = new MediaStream(v.concat(stream.getAudioTracks()));
+      } catch (e) { src = stream; }
+    }
     try {
-      recorder = new MediaRecorder(stream, recType ? { mimeType: recType, videoBitsPerSecond: 8000000 } : {});
+      recorder = new MediaRecorder(src, recType ? { mimeType: recType, videoBitsPerSecond: 8000000 } : {});
     } catch (e) {
-      recorder = new MediaRecorder(stream);
+      recorder = new MediaRecorder(src);
       recType = recorder.mimeType || "";
     }
     recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
     recorder.onstop = saveRecording;
-    recorder.start(1000);
+    // One continuous file. Recording in 1-second pieces can make iPhone videos freeze partway through.
+    recorder.start();
+    keepAwake();
     recStart = Date.now();
     $("recBadge").classList.add("on");
     recBtn.classList.add("recording"); recBtn.textContent = "■ Stop";
@@ -520,6 +645,30 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
   playBtn.onclick = () => toggle();
   $("restartBtn").onclick = restart;
 
+  /* ---------- keep the screen from locking while prompting ---------- */
+  let wakeLock = null;
+  async function keepAwake() {
+    try {
+      if ("wakeLock" in navigator && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      }
+    } catch (e) { wakeLock = null; }
+  }
+  function releaseAwake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
+  // the phone drops the wake lock whenever the page is hidden; take it back when it returns
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && prompter.classList.contains("on")) keepAwake();
+    if (document.visibilityState === "hidden" && recorder && recorder.state !== "inactive") {
+      stopRecording(); pause(); interrupted = true; // save what was recorded before the page went away
+    }
+    if (document.visibilityState === "visible" && interrupted) {
+      interrupted = false;
+      toast("Recording stopped because the screen locked or you left the page. What was recorded so far has been kept.", 9000);
+    }
+  });
+  let interrupted = false;
+
   /* ---------- open / close ---------- */
   function openPrompter() {
     const t = text.value.trim();
@@ -527,11 +676,13 @@ Tip: leave a blank line between sections to give yourself a natural pause."></te
     prompter.classList.add("on");
     document.body.style.overflow = "hidden";
     restart();
+    keepAwake();
     if (settings.useCam && !stream) startCamera(settings.camId);
   }
   function closePrompter() {
     pause();
     stopCamera();
+    releaseAwake();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     prompter.classList.remove("on");
     document.body.style.overflow = "";
